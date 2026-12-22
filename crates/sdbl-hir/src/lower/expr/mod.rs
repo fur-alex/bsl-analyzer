@@ -246,7 +246,45 @@ impl LoweringContext<'_> {
             }
         }
 
-        ExprHir::ColumnRef { parts, ty, range: ref_range }
+        let nested_table = self.lower_nested_table(node);
+
+        ExprHir::ColumnRef { parts, nested_table, ty, range: ref_range }
+    }
+
+    /// The field expressions of a nested table, `Т.Товары.( … )`, or nothing for a plain column.
+    ///
+    /// They are lowered for the objects and queries they name, and for nothing else. A bare
+    /// column there belongs to the tabular section, which is not a source in the scope: resolved
+    /// against the sources that are, it would be typed and reported by the wrong table. So an
+    /// opaque frame stops it, and the tokens and diagnostics of the list are dropped. Those
+    /// already collected are set aside first: a nested query takes whatever it finds pending.
+    fn lower_nested_table(&mut self, column_ref: &syntax::SyntaxNode) -> Vec<ExprHir> {
+        use syntax::ast::{AstNode, SdblFieldList};
+
+        let Some(field_list) = column_ref
+            .children()
+            .find(|child| child.kind() == syntax::SyntaxKind::SDBL_INLINE_TABLE_FIELDS)
+            .and_then(|fields| fields.children().find_map(SdblFieldList::cast))
+        else {
+            return Vec::new();
+        };
+
+        let diagnostics = std::mem::take(&mut self.diagnostics);
+        let source_map = std::mem::take(&mut self.source_map);
+        let graph_only = std::mem::replace(&mut self.graph_only, true);
+        self.scope.push_opaque_frame();
+
+        let fields = field_list
+            .fields()
+            .filter_map(|field| field.expression())
+            .map(|expr| self.lower_expr(&expr))
+            .collect();
+
+        self.scope.pop_frame();
+        self.graph_only = graph_only;
+        self.source_map = source_map;
+        self.diagnostics = diagnostics;
+        fields
     }
 
     /// Reports the first hop past the first that is provably absent from the object the previous
@@ -814,6 +852,7 @@ impl LoweringContext<'_> {
 
         vec![ExprHir::ColumnRef {
             parts,
+            nested_table: Vec::new(),
             ty: SdblType::AnyRef,
             range: name_span(&ranges, col_ref.text_range()),
         }]

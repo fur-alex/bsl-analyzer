@@ -4048,6 +4048,82 @@ fn test_workspace_call_graph_query_ref_links_value_and_cast_objects() {
     assert_eq!(read, ["Номенклатура", "СерииНоменклатуры", "УпаковкиЕдиницыИзмерения"]);
 }
 
+/// An object named inside a nested table, `Источник.ТабличнаяЧасть.( … )`, is read by the
+/// method the same as one named in the outer field list, in either language.
+#[test]
+fn test_workspace_call_graph_query_ref_looks_into_a_nested_table() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, GraphNode};
+    use hir::ConfigsDatabase;
+
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("Catalogs")).unwrap();
+    std::fs::create_dir_all(root.join("Documents")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    for (index, (folder, kind, name)) in
+        [("Catalogs", "Catalog", "Причины"), ("Documents", "Document", "Задание")]
+            .into_iter()
+            .enumerate()
+    {
+        std::fs::write(
+            root.join(format!("{folder}/{name}.xml")),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <{kind} uuid="00000000-0000-0000-0000-00000000000{index}">
+        <Properties>
+            <Name>{name}</Name>
+        </Properties>
+    </{kind}>
+</MetaDataObject>"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())], None);
+
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/Отчеты/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    for query in [
+        "ВЫБРАТЬ З.Товары.(ВЫБОР КОГДА З.Товары.Причина = \
+         ЗНАЧЕНИЕ(Справочник.Причины.ПустаяСсылка) ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Флаг) КАК Товары \
+         ИЗ Документ.Задание КАК З",
+        "SELECT Т.Goods.(VALUE(Catalog.Причины.EmptyRef) AS Empty) AS Goods \
+         FROM Document.Задание AS Т",
+    ] {
+        db.set_file_text(
+            file_id,
+            &format!("Процедура Считать() Экспорт\nЗапрос = \"{query}\";\nКонецПроцедуры"),
+        );
+        let graph = db.workspace_call_graph(SourceRootId(0));
+        let mut read: Vec<(MdoType, String)> = graph
+            .edges()
+            .filter(|e| e.kind == EdgeKind::QueryRef)
+            .filter_map(|e| match &e.to {
+                GraphNode::Mdo { mdo_type, object_name } => {
+                    Some((*mdo_type, object_name.as_str().to_string()))
+                }
+                _ => None,
+            })
+            .collect();
+        read.sort();
+        let mut expected = vec![
+            (MdoType::Catalog, "Причины".to_string()),
+            (MdoType::Document, "Задание".to_string()),
+        ];
+        expected.sort();
+        assert_eq!(read, expected, "{query}");
+    }
+}
+
 /// A method whose FROM table and `ЗНАЧЕНИЕ` name the same object in different case reads
 /// that object once in its outbound facts.
 #[test]
