@@ -374,10 +374,12 @@ fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
                 collect_expr_objects(elem, out);
             }
         }
-        ExprHir::ColumnRef { .. }
-        | ExprHir::Literal { .. }
-        | ExprHir::Parameter { .. }
-        | ExprHir::Missing { .. } => {}
+        ExprHir::ColumnRef { nested_table, .. } => {
+            for field in nested_table {
+                collect_expr_objects(field, out);
+            }
+        }
+        ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. } => {}
     }
 }
 
@@ -453,7 +455,15 @@ fn walk_level_expr<'a>(
     subqueries: &mut Vec<&'a SdblHir>,
 ) {
     match expr {
-        ExprHir::ColumnRef { parts, .. } => cols.push(parts.as_slice()),
+        ExprHir::ColumnRef { parts, nested_table, .. } => {
+            cols.push(parts.as_slice());
+            // A bare column in there is the tabular section's; this level's tables would claim
+            // it for an attribute of the object that has the same name.
+            let mut section_cols = Vec::new();
+            for field in nested_table {
+                walk_level_expr(field, &mut section_cols, subqueries);
+            }
+        }
         ExprHir::Subquery { query, .. } => subqueries.push(query),
         ExprHir::In { expr: inner, values, .. } => {
             walk_level_expr(inner, cols, subqueries);
@@ -566,10 +576,12 @@ fn collect_expr_tables<'a>(expr: &'a ExprHir, out: &mut Vec<&'a ResolvedTable>) 
                 collect_expr_tables(elem, out);
             }
         }
-        ExprHir::ColumnRef { .. }
-        | ExprHir::Literal { .. }
-        | ExprHir::Parameter { .. }
-        | ExprHir::Missing { .. } => {}
+        ExprHir::ColumnRef { nested_table, .. } => {
+            for field in nested_table {
+                collect_expr_tables(field, out);
+            }
+        }
+        ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. } => {}
     }
 }
 
@@ -959,6 +971,11 @@ pub struct UnionHir {
 pub enum ExprHir {
     ColumnRef {
         parts: Vec<Name>,
+        /// The field expressions of a nested table, `Т.Товары.(Поле, ЗНАЧЕНИЕ(...))`; empty for
+        /// any other column. They are kept for the objects and queries they name: a bare column
+        /// among them belongs to the tabular section, which is not resolved here, so it has no
+        /// type.
+        nested_table: Vec<ExprHir>,
         ty: SdblType,
         range: TextRange,
     },

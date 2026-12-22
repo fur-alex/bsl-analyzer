@@ -449,6 +449,7 @@ mod tests {
         FieldHir {
             expr: ExprHir::ColumnRef {
                 parts: vec![sdbl_hir::Name::from(name)],
+                nested_table: Vec::new(),
                 ty: ty.clone(),
                 range: MODULE_RANGE,
             },

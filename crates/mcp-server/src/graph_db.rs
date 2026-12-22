@@ -105,7 +105,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // (`Common[Use][Client].CommonModule`) and enforces owner shadowing, single-argument arity,
 // and preprocessor branch scoping, so version-28 graphs can carry stale call edges when
 // sources match.
-pub(crate) const SCHEMA_VERSION: u32 = 29;
+// 32: an object or a query named inside a nested table of a query, `Т.Товары.( … )`, is read by
+// the method. Older graphs lack those `query_ref` edges for unchanged sources, so they must be
+// rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 32;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

@@ -2429,6 +2429,226 @@ fn collect_referenced_objects_names_parenthesized_cast_target() {
     assert_eq!(field.expr.ty(), &crate::types::SdblType::Unknown);
 }
 
+type GraphReads = (Vec<String>, Vec<(String, String)>, Vec<(bsl_metadata::MdoType, String)>);
+
+/// What one query reads, as the graph collects it: tables, attributes, and the objects its
+/// expressions name. The graph lowers a query without the editor's passes and must read the same.
+fn graph_reads(code: &str, metadata: Option<&bsl_metadata::Configuration>) -> GraphReads {
+    let ast = parser::parse_sdbl(code);
+    assert!(ast.errors().is_empty(), "{code}: {:?}", ast.errors());
+    let resolver = metadata.map(|config| config as &dyn bsl_metadata::QueryMetadataResolver);
+    let read = |package: SdblPackage| -> GraphReads {
+        let (mut tables, mut attributes, mut objects) = (Vec::new(), Vec::new(), Vec::new());
+        for query in package.queries() {
+            query.hir.collect_resolved_tables(&mut tables);
+            query.hir.collect_resolved_attributes(&mut attributes);
+            query.hir.collect_referenced_objects(&mut objects);
+        }
+        (
+            tables.into_iter().map(|table| table.name().to_string()).collect(),
+            attributes.into_iter().map(|(_, object, attribute)| (object, attribute)).collect(),
+            objects,
+        )
+    };
+    let full = read(crate::lower_sdbl_to_hir_with_resolver(&ast, resolver));
+    let graph = read(crate::lower_sdbl_to_hir_for_graph(&ast, resolver));
+    assert_eq!(graph, full, "{code}");
+    full
+}
+
+/// A nested table, `Источник.ТабличнаяЧасть.( … )`, has a field list of its own, and an object
+/// named there is named by the query as much as one in the outer list.
+#[test]
+fn collect_referenced_objects_looks_into_a_nested_table() {
+    use bsl_metadata::MdoType::{Catalog, Enum};
+
+    let reasons = || (Catalog, "Причины".to_string());
+    for (code, expected) in [
+        (
+            "ВЫБРАТЬ З.Товары.(ЗНАЧЕНИЕ(Справочник.Причины.ПустаяСсылка) КАК Пустая) \
+             ИЗ Документ.Задание КАК З",
+            vec![reasons()],
+        ),
+        (
+            "SELECT Task.Goods.(VALUE(Catalog.Reasons.EmptyRef) AS Empty) \
+             FROM Document.Task AS Task",
+            vec![(Catalog, "Reasons".to_string())],
+        ),
+        (
+            "ВЫБРАТЬ З.Ссылка, З.Товары.(Причина КАК Причина, \
+             ВЫБОР КОГДА З.Товары.Причина = ЗНАЧЕНИЕ(Справочник.Причины.ПустаяСсылка) \
+             ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Флаг) КАК Товары ИЗ Документ.Задание КАК З",
+            vec![reasons()],
+        ),
+        (
+            "ВЫБРАТЬ З.Товары.(ВЫРАЗИТЬ(Причина КАК Справочник.Причины) КАК П, \
+             ЗНАЧЕНИЕ(Перечисление.Виды.Товар) КАК Вид) ИЗ Документ.Задание КАК З",
+            vec![reasons(), (Enum, "Виды".to_string())],
+        ),
+        (
+            "ВЫБРАТЬ З.Ссылка.Товары.(ЗНАЧЕНИЕ(Справочник.Причины.ПустаяСсылка) КАК П) \
+             ИЗ Документ.Задание КАК З ОБЪЕДИНИТЬ ВСЕ \
+             ВЫБРАТЬ З.Услуги.(ЗНАЧЕНИЕ(Перечисление.Виды.Услуга) КАК П) ИЗ Документ.Задание КАК З",
+            vec![reasons(), (Enum, "Виды".to_string())],
+        ),
+        (
+            "ВЫБРАТЬ Вл.Т ИЗ (ВЫБРАТЬ \
+             З.Товары.(ЗНАЧЕНИЕ(Справочник.Причины.ПустаяСсылка) КАК П) КАК Т \
+             ИЗ Документ.Задание КАК З) КАК Вл",
+            vec![reasons()],
+        ),
+        ("ВЫБРАТЬ З.Товары.(Причина, Количество) ИЗ Документ.Задание КАК З", vec![]),
+        (
+            "ВЫБРАТЬ З.Товары.(ЗНАЧЕНИЕ(ВидДвиженияНакопления.Приход) КАК Вид) \
+             ИЗ Документ.Задание КАК З",
+            vec![],
+        ),
+    ] {
+        assert_eq!(graph_reads(code, None).2, expected, "{code}");
+    }
+}
+
+/// The editor's tokens of the outer list stay, and the nested list adds none: highlighting only
+/// the objects in it would single them out from the columns beside them.
+#[test]
+fn a_nested_table_leaves_the_tokens_of_the_outer_list() {
+    let code = "ВЫБРАТЬ З.Номер, З.Товары.(ЗНАЧЕНИЕ(Справочник.Причины.ПустаяСсылка) КАК П, \
+                ВЫБОР КОГДА Причина В (ВЫБРАТЬ Пр.Ссылка ИЗ Справочник.Причины КАК Пр) \
+                ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Флаг) КАК Товары, З.Дата ИЗ Документ.Задание КАК З";
+    let package = lower_sdbl_to_hir(&parser::parse_sdbl(code), None);
+    let mut tokens: Vec<_> =
+        package.source_map.all_tokens().map(|(token, _)| token.range).collect();
+    tokens.sort_by_key(|range| range.start());
+    let texts: Vec<_> = tokens
+        .iter()
+        .map(|range| &code[usize::from(range.start())..usize::from(range.end())])
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "ВЫБРАТЬ",
+            "З",
+            "Номер",
+            "З",
+            "Товары",
+            "КАК",
+            "Товары",
+            "З",
+            "Дата",
+            "ИЗ",
+            "Задание",
+            "КАК",
+            "З"
+        ]
+    );
+}
+
+/// `Задание` with an attribute and a tabular section that both have a column `Причина`.
+fn configuration_with_a_shared_column_name() -> std::sync::Arc<bsl_metadata::Configuration> {
+    use bsl_metadata::tabular_section::{TabularSection, TabularSectionAttribute};
+    use bsl_metadata::{Attribute, AttributeType, Configuration, MdoType, MetadataObject, Uuid};
+
+    let reason =
+        || AttributeType::Ref { mdo_type: MdoType::Catalog, name: "Причины".into() };
+    let mut config = Configuration::new("Test");
+    let mut task = MetadataObject::new(MdoType::Document, "Задание");
+    task.add_attribute(Attribute {
+        name: "Причина".into(), name_en: None, attr_type: reason()
+    });
+    let mut goods = TabularSection::new(Uuid::nil(), "Товары");
+    goods.set_attributes(vec![TabularSectionAttribute::new(Uuid::nil(), "Причина", reason())]);
+    task.add_tabular_section(goods);
+    config.add_metadata_object(task);
+    let mut reasons = MetadataObject::new(MdoType::Catalog, "Причины");
+    reasons.add_attribute(Attribute {
+        name: "Группа".into(),
+        name_en: None,
+        attr_type: AttributeType::String { length: Some(10) },
+    });
+    config.add_metadata_object(reasons);
+    std::sync::Arc::new(config)
+}
+
+/// A bare name in the nested list is a column of the tabular section. The object may have an
+/// attribute of the same name, and the query does not read that one.
+#[test]
+fn a_nested_table_column_is_not_an_attribute_of_the_object() {
+    let config = configuration_with_a_shared_column_name();
+    let shared = ("Задание".to_string(), "Причина".to_string());
+
+    let nested = "ВЫБРАТЬ З.Товары.(Причина КАК Причина) ИЗ Документ.Задание КАК З";
+    let (_, attributes, _) = graph_reads(nested, Some(&config));
+    assert!(!attributes.contains(&shared), "{attributes:?}");
+    let package = lower_sdbl_to_hir(&parser::parse_sdbl(nested), Some(config.clone()));
+    let column = &single_query_hir(&package).select.fields[0].expr;
+    let crate::hir::ExprHir::ColumnRef { nested_table, .. } = column else {
+        panic!("a nested table is a column: {column:?}");
+    };
+    assert_eq!(nested_table[0].ty(), &crate::types::SdblType::Unknown);
+
+    let outer = "ВЫБРАТЬ Причина КАК Причина ИЗ Документ.Задание КАК З";
+    let (_, attributes, _) = graph_reads(outer, Some(&config));
+    assert!(attributes.contains(&shared), "the control: {attributes:?}");
+}
+
+/// A query in a condition inside the nested list reads its own tables and attributes.
+#[test]
+fn a_query_inside_a_nested_table_is_read() {
+    let code = "ВЫБРАТЬ З.Товары.(ВЫБОР КОГДА Причина В \
+                (ВЫБРАТЬ П.Ссылка ИЗ Справочник.Причины КАК П ГДЕ П.Группа = \"А\") \
+                ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Флаг) ИЗ Документ.Задание КАК З";
+    let (tables, attributes, _) =
+        graph_reads(code, Some(&configuration_with_a_shared_column_name()));
+    assert_eq!(tables, ["Задание", "Причины"]);
+    assert!(attributes.contains(&("Причины".to_string(), "Группа".to_string())), "{attributes:?}");
+}
+
+/// The nested list is read for what it names, not checked: its columns are not resolved
+/// against the tabular section, so a finding there would rest on the wrong table. A finding of
+/// the outer list written before the nested one stays where it was.
+#[test]
+fn a_nested_table_neither_adds_nor_loses_findings() {
+    use crate::SdblDiagnostic;
+
+    let config = configuration_with_a_shared_column_name();
+    let findings = |code: &str| -> Vec<String> {
+        let ast = parser::parse_sdbl(code);
+        assert!(ast.errors().is_empty(), "{code}: {:?}", ast.errors());
+        lower_sdbl_to_hir(&ast, Some(config.clone()))
+            .all_diagnostics()
+            .filter_map(|diagnostic| match diagnostic {
+                SdblDiagnostic::UnknownField { field_name, .. } => Some(field_name.clone()),
+                SdblDiagnostic::UnknownPredefinedValue { value_name, .. } => {
+                    Some(value_name.clone())
+                }
+                SdblDiagnostic::AmbiguousColumnRef { column_name, .. } => Some(column_name.clone()),
+                SdblDiagnostic::UnavailableAlias { alias, .. } => Some(alias.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(
+        findings(
+            "ВЫБРАТЬ З.НетТакого, З.Товары.(З.НетВТоварах КАК А, Причина КАК П, \
+             ЗНАЧЕНИЕ(Справочник.Причины.НетЗначения) КАК Б, \
+             ВЫБОР КОГДА Причина В (ВЫБРАТЬ П.НетПоля ИЗ Справочник.Причины КАК П) \
+             ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Г) \
+             ИЗ Документ.Задание КАК З, Документ.Задание КАК З2"
+        ),
+        ["НетТакого"]
+    );
+
+    let hidden_alias = |field: &str| {
+        findings(&format!(
+            "ВЫБРАТЬ Вл.Т ИЗ Документ.Задание КАК Внешнее, \
+             (ВЫБРАТЬ {field} КАК Т ИЗ Документ.Задание КАК З) КАК Вл"
+        ))
+    };
+    assert_eq!(hidden_alias("Внешнее.Причина"), ["Внешнее"], "the control");
+    assert!(hidden_alias("З.Товары.(Внешнее.Причина КАК П)").is_empty());
+}
+
 /// A virtual-table field reads the resource it is derived from. The shape is the one a
 /// typical warehouse configuration writes (`ТоварыНаСкладах.Остатки(...).ВНаличииОстаток`):
 /// the read must link to the declared resource `ВНаличии`, not to a `ВНаличииОстаток` the
