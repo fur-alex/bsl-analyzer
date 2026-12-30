@@ -77,7 +77,6 @@ g4_no_to_lowercase_in_domain	crates/hir-ty/src/query_text_dataflow_state.rs	2
 g5_descendants_in_single_pass	crates/ide-diagnostics/src/handlers/bad_words.rs	1
 g5_descendants_in_single_pass	crates/ide-diagnostics/src/handlers/double_negatives.rs	1
 g5_descendants_in_single_pass	crates/ide-diagnostics/src/handlers/magic_date.rs	3
-g5_descendants_in_single_pass	crates/ide-diagnostics/src/handlers/nested_ternary_operator.rs	2
 g5_descendants_in_single_pass	crates/ide-diagnostics/src/handlers/typo.rs	1
 g5_descendants_in_single_pass	crates/ide-diagnostics/src/handlers/useless_ternary_operator.rs	1
 g5_line_index_new_in_ide	crates/ide-diagnostics/src/body_context.rs	1

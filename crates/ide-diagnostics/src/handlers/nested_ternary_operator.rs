@@ -25,47 +25,28 @@ pub fn check_node(node: &SyntaxNode, acc: &mut Vec<Diagnostic<LocalRange>>, ctx:
         return;
     }
 
-    match node.kind() {
-        SyntaxKind::IF_STMT => {
-            if let Some(condition) = find_if_condition(node) {
-                find_and_report_ternaries(&condition, code, ctx, acc);
-            }
-        }
-        SyntaxKind::ELSIF_CLAUSE => {
-            if let Some(condition) = find_elsif_condition(node) {
-                find_and_report_ternaries(&condition, code, ctx, acc);
-            }
-        }
-        SyntaxKind::TERNARY_EXPR => {
-            for nested in node.descendants().skip(1) {
-                if nested.kind() == SyntaxKind::TERNARY_EXPR {
-                    acc.push(make_diagnostic(&nested, code, ctx));
-                }
-            }
-        }
-        _ => {}
+    if node.kind() == SyntaxKind::TERNARY_EXPR && is_nested(node) {
+        acc.push(make_diagnostic(node, code, ctx));
     }
 }
 
-fn find_if_condition(if_stmt: &SyntaxNode) -> Option<SyntaxNode> {
-    if_stmt.children().find(|n| n.kind() == SyntaxKind::EXPR)
-}
-
-fn find_elsif_condition(elsif_clause: &SyntaxNode) -> Option<SyntaxNode> {
-    elsif_clause.children().find(|n| n.kind() == SyntaxKind::EXPR)
-}
-
-fn find_and_report_ternaries(
-    condition: &SyntaxNode,
-    code: DiagnosticCode,
-    ctx: &BodyContext,
-    diagnostics: &mut Vec<Diagnostic<LocalRange>>,
-) {
-    for node in condition.descendants() {
-        if node.kind() == SyntaxKind::TERNARY_EXPR {
-            diagnostics.push(make_diagnostic(&node, code, ctx));
+/// Оператор вложен, если стоит внутри другого тернарного оператора или в
+/// условии `Если`/`ИначеЕсли`. Решение принимается один раз для каждого
+/// оператора, сколько бы охватывающих его конструкций ни было.
+fn is_nested(ternary: &SyntaxNode) -> bool {
+    let mut inner_kind = ternary.kind();
+    for ancestor in ternary.ancestors().skip(1) {
+        match ancestor.kind() {
+            SyntaxKind::TERNARY_EXPR => return true,
+            // Условие — единственное выражение самого узла: операторы веток
+            // лежат глубже, в узлах другого вида.
+            SyntaxKind::IF_STMT | SyntaxKind::ELSIF_CLAUSE => {
+                return inner_kind == SyntaxKind::EXPR
+            }
+            kind => inner_kind = kind,
         }
     }
+    false
 }
 
 fn make_diagnostic(
@@ -201,5 +182,23 @@ mod tests {
         let diagnostics =
             check_diagnostics_for_with_config(code, config, DiagnosticCode::NestedTernaryOperator);
         expect![[r#""#]].assert_eq(&format_diags(code, &diagnostics));
+    }
+
+    #[test]
+    fn each_operator_is_reported_once_however_deep_it_is() {
+        let reported = |code: &str| -> Vec<String> {
+            check_diagnostics_for(code, DiagnosticCode::NestedTernaryOperator)
+                .iter()
+                .map(|d| code[d.range].to_string())
+                .collect()
+        };
+        assert_eq!(
+            reported("Результат = ?(А, 1, ?(Б, 2, ?(В, 3, 4)));\n"),
+            ["?(Б, 2, ?(В, 3, 4))", "?(В, 3, 4)"]
+        );
+        assert_eq!(
+            reported("Если ?(А, ?(Б, 1, 2), 3) = 1 Тогда\n    Х = ?(В, 1, 2);\nКонецЕсли;\n"),
+            ["?(А, ?(Б, 1, 2), 3)", "?(Б, 1, 2)"]
+        );
     }
 }
